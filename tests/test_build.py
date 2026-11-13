@@ -142,6 +142,7 @@ def test_leaves_no_working_files_behind(run):
     out, _ = run([issuer(bond(action(), cusip=C1))])
     assert sorted(p.name for p in out.iterdir()) == [
         "bonds.csv", "bonds.parquet", "rating_actions.csv", "rating_actions.parquet",
+        "rating_periods.csv", "rating_periods.parquet",
         "ratings_compare.csv", "ratings_compare.parquet", "run_report.json"]
 
 

@@ -85,9 +85,45 @@ The full `rating_actions.csv` is far too big for Excel. Export a smaller piece i
 uv run ratings export --issuer "example corp" --from 2020-01-01 --matched-only --file data/output/example.csv
 ```
 
+For ratings at every month end, for example to join to monthly bond returns:
+
+```bash
+uv run ratings monthly --sector Corporate
+```
+
+This writes `data/output/ratings_monthly.parquet`. Narrow it with `--issuer`, `--sector`, `--cusip`, `--from` and `--to`, and end the `--file` name in `.csv` for CSV. Without a filter it covers every bond, which is a very large table. Run it again after each new build.
+
+## 3. Ask questions
+
+These read the last build and take a few seconds at most. They print the first rows; add `--limit 200` to print more, or `--file answer.csv` (or `.parquet`) to save everything.
+
+| Command | What it shows |
+|---|---|
+| `uv run ratings show 123456AB7` | One bond's full history from all three agencies |
+| `uv run ratings issuer "example corp"` | A company's bonds with their latest ratings, rated ones first, including bonds under its other names |
+| `uv run ratings lookup my_cusips.csv --date 2020-06-30` | Ratings for your own list of CUSIPs on a date, or the latest without `--date` |
+| `uv run ratings changes --from 2024-01-01 --to 2024-12-31` | Upgrades and downgrades. `--crossed` keeps only moves between `IG` and `HY` |
+| `uv run ratings splits --sector Corporate` | Bonds the agencies disagree on most |
+| `uv run ratings stats --sector Corporate` | Where ratings stood a year later, in percent, for each agency. `--by company` counts each company once |
+| `uv run ratings first --sector Corporate` | Which agency moved first when two made the same kind of change, and by how many days |
+| `uv run ratings outlooks` | How often a new outlook or watch led to an upgrade or downgrade within a year |
+| `uv run ratings diff path/to/older/build` | What changed since an older build |
+| `uv run ratings doctor` | Missing or mismatched ZIPs, and odd data in the build |
+
+`changes`, `splits`, `stats`, `first` and `outlooks` all take `--sector`; all but `stats` also take `--issuer`.
+
+- **`lookup`** needs a column called `cusip`, or one CUSIP per line. If the list has been through Excel, check that it kept leading zeros and did not turn CUSIPs like `12345E108` into numbers.
+- **`changes`** counts only moves straight from one long-term rating to another, for each agency separately. It leaves out moves across a withdrawal or a spell of conflicting ratings.
+- **`splits`** leaves out bonds where `same_basis` is false, that every agency puts in or near default, or that have matured.
+- **`stats`** compares each year end with the next, from 2013 to the last complete year. Files miss many bonds that were gone before June 2012, so earlier years would be misleading. It counts bonds, not companies, so it will not match the agencies' own published studies. `NR` means withdrawn, matured or no longer ranked. With `--by company`, a company's bonds with the same rating share one vote.
+- **`first`** pairs moves in the same direction, on the same bond, within 180 days of each other (`--within` changes that). A company's bonds moving on the same dates count once. Moving first does not show that one agency caused the other to follow.
+- **`outlooks`** covers S&P only, because the Moody's and Fitch files contain no outlooks or watches. S&P gives outlooks mainly for US public finance bonds; few corporate bonds carry one.
+- **`diff`** needs the older tables, and each build replaces the last. Keep a copy, or build into a new folder with `--out` and pass it with `--from-build`. Bonds without a CUSIP are matched on the agency's own ID or, failing that, their details, so a corrected name can show up as one bond removed and one added.
+- **`doctor`** only reports. It never changes the data.
+
 ## What you get
 
-**`bonds`**: one row per bond, with CUSIP, issuer, name, sector, coupon, maturity, par value and which agencies rate it.
+**`bonds`**: one row per bond, with CUSIP, issuer, name, sector, coupon, maturity, par value and which agencies rate it. It also has one [overall rating](#the-overall-rating), based on the latest published ratings.
 
 **`rating_actions`**: one row per rating action. Join it to `bonds` on `bond_id` to get the CUSIP. `rating_published` is exactly what the agency published. The other rating columns are derived:
 
@@ -97,15 +133,44 @@ uv run ratings export --issuer "example corp" --from 2020-01-01 --matched-only -
 - `rating_scale`: `global`, `short_term`, `national`, `preliminary`, `special`, `withdrawn` or `unrecognised`.
 - `enhancement`: `enhanced` if the rating relies on insurance or a guarantee, `underlying` if it does not, blank if the agency does not say.
 
+**`rating_periods`**: one row per bond, agency and period with the same long-term rating, following the same rules as `ratings_compare` below. A period includes `valid_from` but not `valid_to`, which is blank for the latest one. To get ratings on a date:
+
+```sql
+SELECT * FROM 'data/output/rating_periods.parquet'
+WHERE valid_from <= DATE '2020-06-30' AND (valid_to IS NULL OR valid_to > DATE '2020-06-30')
+```
+
+If an agency ever marks a bond's rating as underlying, only its underlying ratings are used, for the whole history.
+
 **`ratings_compare`**: one row per bond rated by two or more agencies, with each agency's latest published long-term rating and the gap in notches. Enhanced ratings are left out. The status is `rated`, `withdrawn`, `unranked` or `ambiguous`; ambiguous means the published ratings conflict, so none is chosen.
 
 **Check `same_basis` before using `notch_gap`.** It is false when one agency's rating is marked as underlying and another's does not say. Many insured municipal bonds show a large gap for that reason alone: one rating reflects the borrower and the other appears to reflect the insurer. The `_basis` columns show which is which.
 
 In this table, `in_or_near_default` is true when every agency with a ranked rating has the bond at rank 20 or below. Ignore `notch_gap` for these bonds, because the agencies label default differently.
 
+**`ratings_monthly`** (from `ratings monthly`): one row per bond and month end, with each agency's rating side by side and the overall rating. A rating is blank if the agency had none, had withdrawn it, or its ratings conflicted. Months with no rating at all are left out, as are months from maturity onwards. The table stops 12 months before the oldest agency's file date, because agencies may publish that late.
+
 **`run_report.json`**: what was read, skipped, matched and not recognised.
 
 Action codes come from the SEC schema: `HS` already in place when the history starts, `NW` new, `UP` upgrade, `DG` downgrade, and withdrawn because of default (`WD`), because the debt was paid off (`WE`) or for another reason (`WO`). They are blank where the agency left them blank, which S&P often does, for example on affirmations.
+
+## Companies
+
+The agencies often spell the same issuer differently, and issuers change names. In `bonds`, `company_id` groups them, `company` is the most common name, and `company_basis` says how the bond was linked:
+
+- `lei`: the agency gave the issuer's Legal Entity Identifier, which becomes the `company_id`.
+- `cusip`: other bonds with the same first six CUSIP characters point to one company.
+- `name`: the names match after ignoring punctuation, capitals, accents and spellings such as Corp. and Corporation. Acme Inc. and Acme LLC stay separate.
+
+LEIs and CUSIP prefixes are used only for corporate, financial, insurance, sovereign and international public issuers. Elsewhere, they can stand for a conduit, trustee or sponsor behind many unrelated deals, so those bonds are grouped by name alone. A clue that points to more than one company is not used.
+
+This groups issuers, not corporate families: a parent and its subsidiaries are usually separate companies. It can still miss links or, rarely, join two companies with the same name.
+
+## The overall rating
+
+`overall_rank` is the middle of three ratings, the lower of two, or the only one. `worst_rank` is the lowest of them. `grade` is `IG` (investment grade) when `overall_rank` is 10 or better, otherwise `HY` (high yield). Ratings without a rank are ignored.
+
+This is a common convention, not an agency rating. When `same_basis` is false, the overall rating mixes different kinds of rating, so treat it with care.
 
 ## The rating scale
 

@@ -25,4 +25,4 @@ packages = ["src/ratings_history"]
 testpaths = ["tests"]
 
 [tool.uv]
-exclude-newer = "2026-10-10T00:00:00Z"
+exclude-newer = "2026-11-13T00:00:00Z"

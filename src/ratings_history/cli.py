@@ -6,11 +6,12 @@ from pathlib import Path
 
 import duckdb
 
+from . import checks, queries
 from .build import build
-from .output import quoted
-from .sources import SourceProblem, find_zips
+from .monthly import write_monthly
+from .output import file_options, quoted
+from .sources import NAMES, SourceProblem, find_zips
 
-NAMES = {"moodys": "Moody's", "sp": "S&P", "fitch": "Fitch"}
 EXCEL_ROWS = 1_048_575
 
 
@@ -47,10 +48,78 @@ def _export(args):
     con = duckdb.connect()
     n, = con.execute(f"""COPY (SELECT b.cusip, b.issuer, b.name, b.sector, b.coupon, b.maturity, a.*
         FROM {quoted(folder / 'rating_actions.parquet')} a JOIN {quoted(folder / 'bonds.parquet')} b USING (bond_id)
-        WHERE {' AND '.join(where)} ORDER BY a.bond_id, a.agency, a.date) TO {quoted(args.file)} (FORMAT csv, HEADER)""", params).fetchone()
+        WHERE {' AND '.join(where)} ORDER BY a.bond_id, a.agency, a.date) TO {quoted(args.file)} ({file_options(args.file)})""", params).fetchone()
     print(f"{n:,} rows written to {args.file}")
     if n > EXCEL_ROWS:
         print("That is more than Excel can open. Narrow it down with --issuer, --sector, --from or --to.")
+
+
+def _monthly(args):
+    n, last = write_monthly(args.from_build, args.file, issuer=args.issuer, sector=args.sector, cusip=args.cusip,
+                            start=args.from_date, end=args.to_date)
+    print(f"{n:,} rows written to {args.file}")
+    if args.to_date is None or args.to_date > last:
+        print(f"Stops at {last}. Agencies may publish up to 12 months late, so later months could be out of date.")
+
+
+def _table(columns, rows):
+    text = [[("" if v is None else str(v))[:40] for v in r] for r in [columns, *rows]]
+    widths = [max(map(len, c)) for c in zip(*text)]
+    for r in text:
+        print("  ".join(v.ljust(w) for v, w in zip(r, widths)).rstrip())
+
+
+def _answer(args):
+    """Run one of the questions in queries.py, then save the whole answer or print the start of it."""
+    folder = Path(args.from_build)
+    if not (folder / "rating_periods.parquet").exists():
+        raise SourceProblem(f"No rating periods in {folder}. Run `ratings build` first.")
+    with queries.opened(folder) as con:
+        notes = getattr(checks if args.command in ("diff", "doctor") else queries, args.command)(con, folder, args) or []
+        total, = con.execute("SELECT count(*) FROM answer").fetchone()
+        if args.file:
+            con.execute(f"COPY answer TO {quoted(args.file)} ({file_options(args.file)})")
+            print(f"{total:,} rows written to {args.file}")
+        elif args.command == "stats":
+            for agency, columns, rows in queries.matrices(con):
+                print(f"{NAMES[agency]} (% of {columns[-1]})")
+                _table(columns, rows)
+                print()
+        elif con.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'summary'").fetchone()[0]:
+            shown = con.execute("SELECT * FROM summary")
+            columns, rows = [d[0] for d in shown.description], shown.fetchall()
+            if not rows:
+                print("No changes." if args.command == "diff" else "Nothing found.")
+                return
+            _table(columns, rows)
+        else:
+            shown = con.execute(f"SELECT {args.columns} FROM answer LIMIT ?", [args.limit])
+            _table([d[0] for d in shown.description], shown.fetchall())
+            if total > args.limit:
+                print(f"... {total - args.limit:,} more. Use --limit to see more, or --file to save them all.")
+        for n in notes:
+            print(n)
+
+
+def _doctor(args):
+    for line in checks.check_zips(args.data, Path(args.from_build)):
+        print(line)
+    folder = Path(args.from_build)
+    if not (folder / "rating_periods.parquet").exists():
+        print(f"No build in {folder} to check.")
+        return
+    print()
+    _answer(args)
+
+
+def _question(sub, name, help, columns="*", limit=50):
+    q = sub.add_parser(name, help=help)
+    q.add_argument("--from-build", default="data/output", help="folder written by `ratings build`")
+    q.add_argument("--file", help="save the whole answer as .csv or .parquet")
+    if name not in ("stats", "first", "diff", "doctor"):
+        q.add_argument("--limit", type=int, default=limit, help=f"how many rows to print (default: {limit})")
+    q.set_defaults(columns=columns)
+    return q
 
 
 def main(argv=None):
@@ -64,16 +133,53 @@ def main(argv=None):
     b.add_argument("--workers", type=int, help="how many files to read at once")
     b.add_argument("--no-csv", action="store_true", help="write Parquet only")
     e = sub.add_parser("export", help="write a smaller CSV, for example for Excel")
-    e.add_argument("--from-build", default="data/output", help="folder written by `ratings build`")
-    e.add_argument("--file", default="data/output/export.csv")
-    e.add_argument("--issuer", help="part of the issuer name")
-    e.add_argument("--sector", help="for example Corporate or 'US Public'")
-    e.add_argument("--from", dest="from_date", type=dt.date.fromisoformat, metavar="YYYY-MM-DD")
-    e.add_argument("--to", dest="to_date", type=dt.date.fromisoformat, metavar="YYYY-MM-DD")
+    m = sub.add_parser("monthly", help="write each bond's ratings at every month end")
+    for s, file in ((e, "export.csv"), (m, "ratings_monthly.parquet")):
+        s.add_argument("--from-build", default="data/output", help="folder written by `ratings build`")
+        s.add_argument("--file", default=f"data/output/{file}")
+        s.add_argument("--issuer", help="part of the issuer name")
+        s.add_argument("--sector", help="for example Corporate or 'US Public'")
+        s.add_argument("--from", dest="from_date", type=dt.date.fromisoformat, metavar="YYYY-MM-DD")
+        s.add_argument("--to", dest="to_date", type=dt.date.fromisoformat, metavar="YYYY-MM-DD")
+    m.add_argument("--cusip", help="a single bond")
     e.add_argument("--matched-only", action="store_true", help="only bonds rated by two or more agencies")
+
+    ranks = "moodys_rating AS moodys, sp_rating AS sp, fitch_rating AS fitch, overall_rank AS overall, grade"
+    q = _question(sub, "show", "one bond's full history from all agencies",
+                  "date, agency, rating_published, rating_rank AS rank, action, outlook, watch, rating_type", limit=500)
+    q.add_argument("cusip")
+    q = _question(sub, "issuer", "a company's bonds with their latest ratings", f"cusip, issuer, name, maturity, {ranks}")
+    q.add_argument("name", help="part of the issuer name")
+    q = _question(sub, "lookup", "ratings for your own list of CUSIPs", f"cusip, found, issuer, maturity, {ranks}")
+    q.add_argument("list", help="a CSV with a cusip column, or one CUSIP per line")
+    q.add_argument("--date", type=dt.date.fromisoformat, metavar="YYYY-MM-DD", help="ratings held on this date (default: latest)")
+    q = _question(sub, "changes", "upgrades and downgrades")
+    q.add_argument("--from", dest="from_date", type=dt.date.fromisoformat, metavar="YYYY-MM-DD")
+    q.add_argument("--to", dest="to_date", type=dt.date.fromisoformat, metavar="YYYY-MM-DD")
+    q.add_argument("--crossed", action="store_true", help="only moves between investment grade and high yield")
+    s = _question(sub, "splits", "bonds the agencies disagree on most")
+    s.add_argument("--min-gap", type=int, default=2, help="smallest gap in notches (default: 2)")
+    t = _question(sub, "stats", "where ratings were a year later, as a table of percentages")
+    t.add_argument("--from", dest="from_year", type=int, metavar="YEAR", help="first year (default: 2013)")
+    t.add_argument("--to", dest="to_year", type=int, metavar="YEAR", help="last year (default: the last complete one)")
+    t.add_argument("--by", choices=("bond", "company"), default="bond", help="count every bond, or each company once (default: bond)")
+    f = _question(sub, "first", "which agency moves first when two make the same change")
+    f.add_argument("--within", type=int, default=180, metavar="DAYS", help="how close together the moves must be (default: 180)")
+    f.add_argument("--from", dest="from_date", type=dt.date.fromisoformat, metavar="YYYY-MM-DD", help="default: 2013-01-01")
+    f.add_argument("--to", dest="to_date", type=dt.date.fromisoformat, metavar="YYYY-MM-DD")
+    o = _question(sub, "outlooks", "what happened within a year of a new outlook or watch")
+    o.add_argument("--from", dest="from_year", type=int, metavar="YEAR", help="first year (default: 2013)")
+    x = _question(sub, "diff", "what changed since an older build")
+    x.add_argument("old", help="folder with the older build")
+    x = _question(sub, "doctor", "look for missing files and odd data")
+    x.add_argument("--data", default="data/raw", help="folder with the ZIPs (default: data/raw)")
+    for x in (q, s, f, o):
+        x.add_argument("--issuer", help="part of the issuer name")
+    for x in (q, s, t, f, o):
+        x.add_argument("--sector", help="for example Corporate or 'US Public'")
     args = p.parse_args(argv)
     try:
-        {"check": _check, "build": _build, "export": _export}[args.command](args)
+        {"check": _check, "build": _build, "export": _export, "monthly": _monthly, "doctor": _doctor}.get(args.command, _answer)(args)
     except SourceProblem as problem:
         print(problem, file=sys.stderr)
         return 1

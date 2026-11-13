@@ -56,3 +56,9 @@ def test_export_includes_the_cusip(data):
     exported(data)
     with open(data / "x.csv", newline="") as f:
         assert {r["cusip"] for r in csv.DictReader(f)} == {"TEST00011", ""}
+
+
+def test_export_writes_parquet_when_the_file_name_says_so(data):
+    call(data, "build", "--workers", "1")
+    assert call(data, "export", "--file", str(data / "x.parquet")) == 0
+    assert (data / "x.parquet").read_bytes()[:4] == b"PAR1"

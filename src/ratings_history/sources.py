@@ -7,6 +7,9 @@ from typing import NamedTuple
 from .parse import BadFile, parse_file
 
 
+NAMES = {"moodys": "Moody's", "sp": "S&P", "fitch": "Fitch"}
+
+
 class SourceProblem(Exception):
     """Something the user needs to fix in their data folder."""
 
