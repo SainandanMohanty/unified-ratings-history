@@ -1,4 +1,5 @@
 """Compare two builds, and look for problems in the ZIPs and the finished tables."""
+import datetime as dt
 import re
 from pathlib import Path
 
@@ -25,6 +26,11 @@ def diff(con, folder, args):
     for f in ("bonds", "rating_actions"):
         if not (old / f"{f}.parquet").exists():
             raise SourceProblem(f"No tables in {old}. Give the folder of an older build.")
+    late = "added late: dated before the older files should already have been complete."
+    try:
+        until = complete_until(con, old)
+    except SourceProblem as problem:  # the date only separates late additions from new ones
+        until, late = dt.date.min, f"{problem} Every added action is listed as new."
     _side(con, "old_side", old)
     _side(con, "new_side", folder)
     for side in ("old", "new"):  # reading the strings once per side is what takes the time
@@ -35,6 +41,11 @@ def diff(con, folder, args):
         con.execute(f"CREATE TABLE {side} AS SELECT * FROM {source} SEMI JOIN {side}_keys USING (whole)")
     for side, other in (("added", "old_keys"), ("removed", "new_keys")):
         con.execute(f"CREATE TABLE {side}_bonds AS SELECT DISTINCT bond FROM {side} s ANTI JOIN {other} o ON o.bond = s.bond")
+    con.execute(f"""CREATE TABLE details AS SELECT n.cusip, n.issuer, n.name, concat_ws('; ', {", ".join(
+        f"CASE WHEN o.{c} IS DISTINCT FROM n.{c} THEN '{c}: ' || coalesce(o.{c}::VARCHAR, 'blank') || ' to ' || coalesce(n.{c}::VARCHAR, 'blank') END"
+        for c in ("issuer", "name", "sector", "coupon", "maturity"))}) AS detail
+        FROM {quoted(old / 'bonds.parquet')} o JOIN {quoted(folder / 'bonds.parquet')} n USING (cusip)
+        WHERE (o.issuer, o.name, o.sector, o.coupon, o.maturity) IS DISTINCT FROM (n.issuer, n.name, n.sector, n.coupon, n.maturity)""")
     con.execute("""CREATE TABLE answer AS
         WITH a AS (SELECT * FROM added ANTI JOIN added_bonds USING (bond)), r AS (SELECT * FROM removed ANTI JOIN removed_bonds USING (bond)),
         changed AS (
@@ -43,19 +54,21 @@ def diff(con, folder, args):
                    string_agg(DISTINCT a.rating, ' / ' ORDER BY a.rating) AS new_rating
             FROM a JOIN r USING (slot) GROUP BY slot)
         SELECT 'new bond' AS change, agency, any_value(cusip) AS cusip, any_value(issuer) AS issuer, any_value(name) AS name, min(date) AS date,
-               NULL::VARCHAR AS old_rating, arg_max(rating, date) AS new_rating
+               NULL::VARCHAR AS old_rating, arg_max(rating, date) AS new_rating, NULL::VARCHAR AS detail
         FROM added SEMI JOIN added_bonds USING (bond) GROUP BY bond, agency
-        UNION ALL SELECT 'bond removed', agency, any_value(cusip), any_value(issuer), any_value(name), min(date), arg_max(rating, date), NULL
+        UNION ALL SELECT 'bond removed', agency, any_value(cusip), any_value(issuer), any_value(name), min(date), arg_max(rating, date), NULL, NULL
         FROM removed SEMI JOIN removed_bonds USING (bond) GROUP BY bond, agency
-        UNION ALL SELECT 'action altered', * EXCLUDE (slot) FROM changed
-        UNION ALL SELECT CASE WHEN date >= $until THEN 'new action' ELSE 'added late' END, agency, cusip, issuer, name, date, NULL, rating
+        UNION ALL SELECT 'action altered', * EXCLUDE (slot), NULL FROM changed
+        UNION ALL SELECT CASE WHEN date >= $until THEN 'new action' ELSE 'added late' END, agency, cusip, issuer, name, date, NULL, rating, NULL
         FROM a ANTI JOIN changed USING (slot)
-        UNION ALL SELECT 'action removed', agency, cusip, issuer, name, date, rating, NULL FROM r ANTI JOIN changed USING (slot)
-        ORDER BY change, agency, date, cusip""", {"until": complete_until(con, old)})
-    con.execute(f"""CREATE TABLE summary AS SELECT change, {', '.join(f"count(*) FILTER (agency = '{a}') AS {a}" for a in LABELS)}
+        UNION ALL SELECT 'action removed', agency, cusip, issuer, name, date, rating, NULL, NULL FROM r ANTI JOIN changed USING (slot)
+        UNION ALL SELECT 'details changed', NULL, cusip, issuer, name, NULL, NULL, NULL, detail FROM details
+        ORDER BY change, agency, date, cusip""", {"until": until})
+    con.execute(f"""CREATE TABLE summary AS SELECT change, {', '.join(f"count(*) FILTER (agency = '{a}') AS {a}" for a in LABELS)}, count(*) AS total
         FROM answer GROUP BY change ORDER BY change""")
-    return ["added late: dated before the older files should already have been complete.",
-            "action altered: same bond, date and rating type, but different content. Add --file to save every change."]
+    return [late,
+            "action altered: same bond, date and rating type, but different content. Add --file to save every change.",
+            "details changed: a bond with a CUSIP has a different issuer, name, sector, coupon or maturity. These count only in the total."]
 
 
 def check_zips(data, build):
@@ -85,7 +98,11 @@ def doctor(con, folder, args):
     value = "(strpos('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ*@#', substr(cusip, {i}, 1)) - 1) * {m}"
     digits = [value.format(i=i, m=2 - i % 2) for i in range(1, 9)]
     total = " + ".join(f"({d}) // 10 + ({d}) % 10" for d in digits)
-    until = complete_until(con, folder)
+    notes = []
+    try:
+        until = complete_until(con, folder)
+    except SourceProblem as problem:  # the other checks do not need it
+        until, notes = dt.date.min, [f"{problem} Bonds still rated after maturity were not checked."]
     held = "FROM periods p JOIN bonds b USING (bond_id) WHERE p.valid_to IS NULL AND"
     checks = {
         "still rated after maturity": f"SELECT p.agency, b.*, p.rating || ', matured ' || b.maturity AS detail {held} p.status IN ('rated', 'unranked') AND b.maturity < $until",
@@ -101,4 +118,4 @@ def doctor(con, folder, args):
     order = " ".join(f"WHEN '{c}' THEN {n}" for n, c in enumerate(checks))
     con.execute(f"""CREATE TABLE summary AS SELECT "check", count(*) AS found, first(cusip) FILTER (cusip IS NOT NULL) AS example
         FROM answer GROUP BY "check" ORDER BY CASE "check" {order} END""")
-    return ["These come from the agencies' files as published. Nothing was changed. Add --file to list every case."]
+    return notes + ["These come from the agencies' files as published. Nothing was changed. Add --file to list every case."]

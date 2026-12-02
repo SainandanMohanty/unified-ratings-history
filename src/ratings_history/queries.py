@@ -48,13 +48,25 @@ def _filters(args):
     return where, params
 
 
+def _late(con, folder, end):
+    """A warning if a question reaches past what the agencies must have published."""
+    try:
+        until = complete_until(con, folder)
+    except SourceProblem as problem:
+        return [str(problem)]
+    if end and end < until:
+        return []
+    return [f"Agencies may publish up to 12 months late, so anything after {until - dt.timedelta(days=1)} may be incomplete or out of date."]
+
+
 def _side_by_side(con, date=None):
-    """Create `held`: each picked bond's ratings on a date, or the latest ones."""
+    """Create `held`: each picked bond's ratings on a date, or the latest ones. A matured bond has none on that date."""
     when = "p.valid_from <= $day AND (p.valid_to IS NULL OR p.valid_to > $day)" if date else "p.valid_to IS NULL"
+    alive = "WHERE maturity IS NULL OR maturity > $day" if date else ""
     con.execute(f"""CREATE TABLE held AS SELECT * EXCLUDE ({', '.join(f'{a}_basis' for a in LABELS)}),
             {overall_sql([f'{a}_rank' for a in LABELS], [f'{a}_basis' for a in LABELS])}
         FROM (SELECT p.bond_id, {side_by_side('p')} FROM periods p
-              WHERE p.bond_id IN (SELECT bond_id FROM picked) AND p.status IN ('rated', 'unranked') AND {when} GROUP BY ALL)""",
+              WHERE p.bond_id IN (SELECT bond_id FROM picked {alive}) AND p.status IN ('rated', 'unranked') AND {when} GROUP BY ALL)""",
                 {"day": date} if date else {})
 
 
@@ -93,6 +105,8 @@ def _read_list(path):
             lines = [r for r in csv.reader(f) if any(c.strip() for c in r)]
     except (OSError, UnicodeDecodeError, csv.Error) as e:
         raise SourceProblem(f"Could not read {path}: {e}") from e
+    if any(sum(bool(c.strip()) for c in r) > 1 or ";" in r[0] or "\t" in r[0] for r in lines) and "cusip" not in [c.strip().lower() for c in lines[0]]:
+        raise SourceProblem(f"Cannot tell which column of {path} holds the CUSIPs. Use commas between columns and a column called cusip.")
     header = [c.strip().lower() for c in lines[0]] if lines else []
     column = header.index("cusip") if "cusip" in header else 0
     cusips = [r[column].strip().upper() if len(r) > column else "" for r in lines[1 if "cusip" in header else 0:]]
@@ -110,9 +124,7 @@ def lookup(con, folder, args):
         h.* EXCLUDE (bond_id) FROM wanted w LEFT JOIN picked b USING (cusip) LEFT JOIN held h USING (bond_id) ORDER BY w.n""")
     missing, = con.execute("SELECT count(*) FROM answer WHERE NOT found").fetchone()
     notes = [f"{missing:,} of {len(cusips):,} not found."] if missing else []
-    if args.date and args.date >= complete_until(con, folder):
-        notes.append("Agencies may publish up to 12 months late, so ratings on that date could be out of date.")
-    return notes
+    return notes + (_late(con, folder, args.date) if args.date else [])
 
 
 def changes(con, folder, args):
@@ -128,6 +140,7 @@ def changes(con, folder, args):
         SELECT m.date, b.cusip, b.issuer, b.name, m.agency, m.direction, m.from_rating, m.to_rating, abs(now - before) AS notches,
                CASE WHEN before <= {limit} AND now > {limit} THEN 'IG to HY' WHEN before > {limit} AND now <= {limit} THEN 'HY to IG' END AS crossed
         FROM moves m JOIN bonds b USING (bond_id) WHERE {' AND '.join(where)} ORDER BY m.date, b.issuer, b.cusip, m.agency""", params)
+    return _late(con, folder, args.to_date)
 
 
 def splits(con, folder, args):
@@ -185,12 +198,16 @@ def matrices(con):
 
 def first(con, folder, args):
     where, params = _filters(args)
+    until = complete_until(con, folder)
+    if not (args.to_date and args.to_date >= until):  # later months are used only when asked for
+        where.append("m.date < $until")
+        params["until"] = until
     params |= {"within": args.within, "first": args.from_date or dt.date(FIRST_YEAR, 1, 1), "last": args.to_date or dt.date.max}
     pairs = " UNION ALL ".join(
         f"SELECT '{a}, {b}' AS agencies, agency = '{a}' AS is_a, * FROM picked WHERE agency IN ('{a}', '{b}')"
         for a, b in itertools.combinations(LABELS, 2))
     con.execute(f"""CREATE TABLE picked AS SELECT m.*, b.company_id, b.company FROM moves m JOIN bonds b USING (bond_id)
-        WHERE b.agency_count > 1 AND {' AND '.join(where)}""", {k: v for k, v in params.items() if k in ("issuer", "sector")})
+        WHERE b.agency_count > 1 AND {' AND '.join(where)}""", {k: v for k, v in params.items() if k in ("issuer", "sector", "until")})
     # An episode is a run of moves in one direction, by either agency, each within the window of the one before.
     con.execute(f"""CREATE TABLE answer AS
         WITH paired AS ({pairs}),
@@ -198,10 +215,11 @@ def first(con, folder, args):
             SELECT *, coalesce(lag(direction) OVER w <> direction OR date - lag(date) OVER w > $within, true) AS starts
             FROM paired WINDOW w AS (PARTITION BY agencies, bond_id ORDER BY date, direction, is_a)),
         numbered AS (SELECT *, sum(starts::INT) OVER (PARTITION BY agencies, bond_id ORDER BY date, direction, is_a) AS episode FROM marked),
-        met AS (
-            SELECT agencies, bond_id, company_id, company, direction, min(date) FILTER (is_a) AS a, min(date) FILTER (NOT is_a) AS b
-            FROM numbered GROUP BY agencies, bond_id, company_id, company, direction, episode
-            HAVING a IS NOT NULL AND b IS NOT NULL AND min(basis) = max(basis) AND abs(a - b) <= $within)
+        met AS (  -- the earliest two moves, one by each agency, that are close enough together
+            SELECT agencies, bond_id, x.company_id, x.company, x.direction, x.date AS a, y.date AS b
+            FROM (SELECT * FROM numbered WHERE is_a) x JOIN (SELECT * FROM numbered WHERE NOT is_a) y USING (agencies, bond_id, episode)
+            WHERE x.basis = y.basis AND abs(x.date - y.date) <= $within
+            QUALIFY row_number() OVER (PARTITION BY agencies, bond_id, episode ORDER BY greatest(x.date, y.date), least(x.date, y.date)) = 1)
         SELECT any_value(company) AS company, agencies, direction,
                CASE WHEN a < b THEN split_part(agencies, ', ', 1) WHEN b < a THEN split_part(agencies, ', ', 2) ELSE 'same day' END AS first,
                least(a, b) AS first_date, greatest(a, b) AS second_date, abs(a - b) AS days, count(*) AS bonds
@@ -211,7 +229,8 @@ def first(con, folder, args):
             round(100.0 * count(*) / sum(count(*)) OVER (PARTITION BY agencies, direction), 1) AS percent, median(days) AS median_days
         FROM answer GROUP BY agencies, direction, first ORDER BY agencies, direction, first = 'same day', first""")
     return [f"Moves in the same direction within {args.within} days of each other. A company's bonds moving on the same dates count once.",
-            "Add --file to save every event."]
+            "Add --file to save every event."] + (_late(con, folder, args.to_date) if args.to_date else [
+                f"Stops at {until - dt.timedelta(days=1)}, because later months may be incomplete. Use --to to include them."])
 
 
 def outlooks(con, folder, args):

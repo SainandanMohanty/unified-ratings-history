@@ -46,6 +46,19 @@ def test_diff_matches_bonds_without_a_cusip(diff):
     assert diff([bond(A1, ini="7"), bond(A1, name="x")], [bond(A1, name="x"), bond(A1, ini="7")]) == []
 
 
+def test_diff_reports_corrected_bond_details(tmp_path, capsys):
+    for name, bonds in (("old", bond(A1, cusip=C1, name="Old", maturity="2030-01-01")), ("new", bond(A1, cusip=C1, name="New", maturity="2040-01-01"))):
+        write_zip(tmp_path / name / "raw/m.zip", document(issuer(bonds)))
+        build(tmp_path / name / "raw", tmp_path / name / "out", workers=1, csv=False)
+    args = ["diff", str(tmp_path / "old/out"), "--from-build", str(tmp_path / "new/out")]
+    assert main(args) == 0
+    assert "details changed" in capsys.readouterr().out
+    assert main([*args, "--file", str(tmp_path / "d.csv")]) == 0
+    with open(tmp_path / "d.csv", newline="") as f:
+        r, = csv.DictReader(f)
+    assert (r["change"], r["cusip"], r["detail"]) == ("details changed", C1, "name: Old to New; maturity: 2030-01-01 to 2040-01-01")
+
+
 def test_diff_needs_an_older_build(tmp_path, run_agencies, capsys):
     out = run_agencies(moodys=[bond(A1)])
     assert main(["diff", str(tmp_path / "nothing"), "--from-build", str(out)]) == 1
@@ -89,3 +102,19 @@ def test_doctor_says_when_the_zips_are_newer_than_the_build(run_agencies, tmp_pa
     assert "newer than" not in doctor(tmp_path, capsys)
     os.utime(out / "run_report.json", (1, 1))
     assert "newer than" in doctor(tmp_path, capsys)
+
+
+def test_doctor_says_when_files_have_no_date_and_carries_on(tmp_path, capsys):
+    write_zip(tmp_path / "raw/m.zip", document(issuer(bond(A1, coupon="0.4")), date=None))
+    build(tmp_path / "raw", tmp_path / "out", workers=1)
+    text = doctor(tmp_path, capsys)
+    assert "no creation date" in text and "coupon above 25%" in text
+
+
+def test_diff_still_works_when_the_older_files_have_no_date(tmp_path, capsys):
+    for name, date, actions in (("old", None, [A1]), ("new", "2026-10-01", [A1, action("A2", "2021-01-01")])):
+        write_zip(tmp_path / name / "raw/m.zip", document(issuer(bond(*actions, cusip=C1)), date=date))
+        build(tmp_path / name / "raw", tmp_path / name / "out", workers=1, csv=False)
+    assert main(["diff", str(tmp_path / "old/out"), "--from-build", str(tmp_path / "new/out")]) == 0
+    text = capsys.readouterr().out
+    assert "new action" in text and "no creation date" in text and "added late" not in text

@@ -1,7 +1,10 @@
 """Write the finished tables."""
+import datetime as dt
+import json
 import os
 
 from .companies import group_companies
+from .sources import NAMES, SourceProblem
 
 LABELS = ("moodys", "sp", "fitch")
 LOWEST_INVESTMENT_GRADE = 10  # Baa3 / BBB-
@@ -120,13 +123,30 @@ def side_by_side(alias):
 
 
 def file_options(file):
-    return "FORMAT csv, HEADER" if str(file).lower().endswith(".csv") else "FORMAT parquet, COMPRESSION zstd"
+    name = str(file).lower()
+    if name.endswith(".csv"):
+        return "FORMAT csv, HEADER"
+    if name.endswith(".parquet"):
+        return "FORMAT parquet, COMPRESSION zstd"
+    raise SourceProblem(f"Cannot write {file}. End the file name in .csv or .parquet.")
 
 
 def complete_until(con, folder):
-    """The first day not safely covered. Agencies may publish 12 months late, so the oldest agency file decides."""
-    return con.execute(f"""SELECT date_trunc('month', min(newest) - INTERVAL 12 MONTH)::DATE
-        FROM (SELECT max(file_date) AS newest FROM {quoted(folder / 'rating_actions.parquet')} GROUP BY agency)""").fetchone()[0]
+    """The first day not safely covered. Agencies may publish 12 months late, so the oldest ZIP decides."""
+    actions = quoted(folder / "rating_actions.parquet")
+    dates = dict(con.execute(f"SELECT agency, max(file_date) FROM {actions} GROUP BY agency").fetchall())
+    # An agency can have several ZIPs of different ages. Only the report knows each one's date; older builds lack it.
+    report = folder / "run_report.json"
+    if report.exists():
+        for agency, about in json.loads(report.read_text())["agencies"].items():
+            if agency in dates and "oldest_zip_date" in about:
+                dates[agency] = about["oldest_zip_date"] and dt.date.fromisoformat(about["oldest_zip_date"])
+    undated = [NAMES[a] for a in LABELS if a in dates and dates[a] is None]
+    if undated or not dates:
+        raise SourceProblem(f"Some {' and '.join(undated)} files have no creation date, so it is not clear which months are complete."
+                            if undated else f"No rating actions in {folder}.")
+    oldest = min(dates.values())
+    return dt.date(oldest.year - 1, oldest.month, 1)
 
 
 def write_tables(con, work, csv):

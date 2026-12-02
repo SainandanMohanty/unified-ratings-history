@@ -2,7 +2,7 @@ import csv
 
 import duckdb
 import pytest
-from builders import action, bond
+from builders import action, bond, document, issuer, write_zip
 
 from ratings_history.cli import main
 
@@ -104,3 +104,19 @@ def test_monthly_can_be_narrowed_and_written_as_csv(run_agencies):
 def test_monthly_without_a_build_says_what_to_do(tmp_path, capsys):
     assert main(["monthly", "--from-build", str(tmp_path)]) == 1
     assert "ratings build" in capsys.readouterr().err
+
+
+def test_the_oldest_zip_decides_where_monthly_stops(run_agencies, tmp_path):
+    for sector, date, cusip in (("Corporate", "2025-10-01", C1), ("Financial", "2026-10-01", C2)):
+        write_zip(tmp_path / f"raw/SP-{sector}-{date}.zip", document(issuer(bond(action("A", "2024-07-15"), cusip=cusip)), agency="sp", date=date))
+    assert str(monthly(run_agencies())[-1]["month_end"]) == "2024-09-30"
+
+
+@pytest.mark.parametrize("command", [["monthly", "--file", "m.csv"], ["stats"], ["outlooks"], ["first"]])
+def test_files_without_a_date_are_explained(run_agencies, tmp_path, monkeypatch, capsys, command):
+    monkeypatch.chdir(tmp_path)
+    write_zip(tmp_path / "raw/s.zip", document(issuer(bond(action("A"), cusip=C1)), agency="sp", date=None))
+    out = run_agencies(moodys=[bond(action("A1"), cusip=C1)])
+    assert main([*command, "--from-build", str(out)]) == 1
+    text = capsys.readouterr().err
+    assert "S&P" in text and "Moody's" not in text

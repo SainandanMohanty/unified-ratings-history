@@ -62,3 +62,20 @@ def test_export_writes_parquet_when_the_file_name_says_so(data):
     call(data, "build", "--workers", "1")
     assert call(data, "export", "--file", str(data / "x.parquet")) == 0
     assert (data / "x.parquet").read_bytes()[:4] == b"PAR1"
+
+
+@pytest.mark.parametrize("name", ["x.txt", "x.csv.gz", "x"])
+def test_other_file_types_are_refused(data, capsys, name):
+    call(data, "build", "--workers", "1")
+    assert call(data, "export", "--file", str(data / name)) == 1
+    assert ".csv or .parquet" in capsys.readouterr().err
+    assert not (data / name).exists()
+
+
+@pytest.mark.parametrize("command, name", [("export", "export.csv"), ("monthly", "ratings_monthly.parquet")])
+def test_files_go_into_the_build_they_came_from(run_agencies, tmp_path, monkeypatch, command, name):
+    out = run_agencies(moodys=[bond(action(), cusip="TEST00011")])
+    (tmp_path / "data/output").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    assert main([command, "--from-build", str(out)]) == 0
+    assert (out / name).exists() and not (tmp_path / "data/output" / name).exists()

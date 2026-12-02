@@ -35,6 +35,7 @@ def _build(args):
 
 def _export(args):
     folder = Path(args.from_build)
+    args.file = args.file or folder / "export.csv"
     if not (folder / "rating_actions.parquet").exists():
         raise SourceProblem(f"No tables in {folder}. Run `ratings build` first.")
     where, params = ["true"], []
@@ -55,6 +56,7 @@ def _export(args):
 
 
 def _monthly(args):
+    args.file = args.file or Path(args.from_build) / "ratings_monthly.parquet"
     n, last = write_monthly(args.from_build, args.file, issuer=args.issuer, sector=args.sector, cusip=args.cusip,
                             start=args.from_date, end=args.to_date)
     print(f"{n:,} rows written to {args.file}")
@@ -90,8 +92,10 @@ def _answer(args):
             columns, rows = [d[0] for d in shown.description], shown.fetchall()
             if not rows:
                 print("No changes." if args.command == "diff" else "Nothing found.")
-                return
-            _table(columns, rows)
+                if args.command == "diff":  # its notes only explain the kinds of change
+                    return
+            else:
+                _table(columns, rows)
         else:
             shown = con.execute(f"SELECT {args.columns} FROM answer LIMIT ?", [args.limit])
             _table([d[0] for d in shown.description], shown.fetchall())
@@ -136,7 +140,7 @@ def main(argv=None):
     m = sub.add_parser("monthly", help="write each bond's ratings at every month end")
     for s, file in ((e, "export.csv"), (m, "ratings_monthly.parquet")):
         s.add_argument("--from-build", default="data/output", help="folder written by `ratings build`")
-        s.add_argument("--file", default=f"data/output/{file}")
+        s.add_argument("--file", help=f"a .csv or .parquet file (default: {file} in the build's folder)")
         s.add_argument("--issuer", help="part of the issuer name")
         s.add_argument("--sector", help="for example Corporate or 'US Public'")
         s.add_argument("--from", dest="from_date", type=dt.date.fromisoformat, metavar="YYYY-MM-DD")
@@ -179,6 +183,8 @@ def main(argv=None):
         x.add_argument("--sector", help="for example Corporate or 'US Public'")
     args = p.parse_args(argv)
     try:
+        if getattr(args, "file", None):
+            file_options(args.file)  # refuse a bad name before doing the work
         {"check": _check, "build": _build, "export": _export, "monthly": _monthly, "doctor": _doctor}.get(args.command, _answer)(args)
     except SourceProblem as problem:
         print(problem, file=sys.stderr)

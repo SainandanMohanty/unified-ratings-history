@@ -91,7 +91,7 @@ For ratings at every month end, for example to join to monthly bond returns:
 uv run ratings monthly --sector Corporate
 ```
 
-This writes `data/output/ratings_monthly.parquet`. Narrow it with `--issuer`, `--sector`, `--cusip`, `--from` and `--to`, and end the `--file` name in `.csv` for CSV. Without a filter it covers every bond, which is a very large table. Run it again after each new build.
+This writes `ratings_monthly.parquet` into the build's folder, `data/output/` unless you give `--from-build`. Narrow it with `--issuer`, `--sector`, `--cusip`, `--from` and `--to`, and end the `--file` name in `.csv` for CSV. Without a filter it covers every bond, which is a very large table. Run it again after each new build.
 
 ## 3. Ask questions
 
@@ -112,13 +112,13 @@ These read the last build and take a few seconds at most. They print the first r
 
 `changes`, `splits`, `stats`, `first` and `outlooks` all take `--sector`; all but `stats` also take `--issuer`.
 
-- **`lookup`** needs a column called `cusip`, or one CUSIP per line. If the list has been through Excel, check that it kept leading zeros and did not turn CUSIPs like `12345E108` into numbers.
-- **`changes`** counts only moves straight from one long-term rating to another, for each agency separately. It leaves out moves across a withdrawal or a spell of conflicting ratings.
+- **`lookup`** needs a column called `cusip`, with commas between columns, or one CUSIP per line. With `--date`, bonds that had matured by then have no ratings. If the list has been through Excel, check that it kept leading zeros and did not turn CUSIPs like `12345E108` into numbers.
+- **`changes`** counts only moves straight from one long-term rating to another, for each agency separately. It leaves out moves across a withdrawal or a spell of conflicting ratings. The last 12 months may be incomplete.
 - **`splits`** leaves out bonds where `same_basis` is false, that every agency puts in or near default, or that have matured.
 - **`stats`** compares each year end with the next, from 2013 to the last complete year. Files miss many bonds that were gone before June 2012, so earlier years would be misleading. It counts bonds, not companies, so it will not match the agencies' own published studies. `NR` means withdrawn, matured or no longer ranked. With `--by company`, a company's bonds with the same rating share one vote.
-- **`first`** pairs moves in the same direction, on the same bond, within 180 days of each other (`--within` changes that). A company's bonds moving on the same dates count once. Moving first does not show that one agency caused the other to follow.
+- **`first`** pairs moves in the same direction, on the same bond, within 180 days of each other (`--within` changes that). A company's bonds moving on the same dates count once. It leaves out the last 12 months, which may be incomplete, unless `--to` reaches into them. Moving first does not show that one agency caused the other to follow.
 - **`outlooks`** covers S&P only, because the Moody's and Fitch files contain no outlooks or watches. S&P gives outlooks mainly for US public finance bonds; few corporate bonds carry one.
-- **`diff`** needs the older tables, and each build replaces the last. Keep a copy, or build into a new folder with `--out` and pass it with `--from-build`. Bonds without a CUSIP are matched on the agency's own ID or, failing that, their details, so a corrected name can show up as one bond removed and one added.
+- **`diff`** needs the older tables, and each build replaces the last. Keep a copy, or build into a new folder with `--out` and pass it with `--from-build`. Bonds without a CUSIP are matched on the agency's own ID or, failing that, their details, so a corrected name can show up as one bond removed and one added. For bonds with a CUSIP, it also reports a changed issuer, name, sector, coupon or maturity.
 - **`doctor`** only reports. It never changes the data.
 
 ## What you get
@@ -148,7 +148,7 @@ If an agency ever marks a bond's rating as underlying, only its underlying ratin
 
 In this table, `in_or_near_default` is true when every agency with a ranked rating has the bond at rank 20 or below. Ignore `notch_gap` for these bonds, because the agencies label default differently.
 
-**`ratings_monthly`** (from `ratings monthly`): one row per bond and month end, with each agency's rating side by side and the overall rating. A rating is blank if the agency had none, had withdrawn it, or its ratings conflicted. Months with no rating at all are left out, as are months from maturity onwards. The table stops 12 months before the oldest agency's file date, because agencies may publish that late.
+**`ratings_monthly`** (from `ratings monthly`): one row per bond and month end, with each agency's rating side by side and the overall rating. A rating is blank if the agency had none, had withdrawn it, or its ratings conflicted. Months with no rating at all are left out, as are months from maturity onwards. The table stops 12 months before the date of the oldest ZIP, because agencies may publish that late.
 
 **`run_report.json`**: what was read, skipped, matched and not recognised.
 

@@ -39,7 +39,7 @@ def _table(rows, schema):
 
 def _process(zip_path, zip_no, entries, part_path):
     """Read some files from one ZIP. Actions go to a working file, bond details back to the caller."""
-    inst, acts, count, unknown = [], [], Counter(), Counter()
+    inst, acts, count, unknown, dates = [], [], Counter(), Counter(), set()
     with zipfile.ZipFile(zip_path) as z:
         for file_no, entry in entries:
             count["files_read"] += 1
@@ -50,6 +50,7 @@ def _process(zip_path, zip_no, entries, part_path):
             except (BadFile, zipfile.BadZipFile):
                 count["files_unreadable"] += 1
                 continue
+            dates.add(r.file_date)
             count.update(company_records_skipped=r.company_records, actions_read=r.actions_read,
                          duplicates_dropped=r.duplicates, bad_dates=r.bad_dates, bonds=len(r.bonds))
             for n, b in enumerate(r.bonds):
@@ -65,7 +66,7 @@ def _process(zip_path, zip_no, entries, part_path):
                                  a.note, a.issuer_paid, r.file_date))
     count["actions_written"] = len(acts)
     pq.write_table(_table(acts, PARTS), part_path, compression="zstd")
-    return _table(inst, INSTRUMENTS), count, unknown
+    return _table(inst, INSTRUMENTS), count, unknown, dates
 
 
 def _tasks(sources, task_bytes):
@@ -99,23 +100,24 @@ def build(raw, out, workers=None, csv=True, task_bytes=50_000_000, progress=lamb
         (work / "parts").mkdir()
         jobs = [(s.agency, (str(s.path), zip_no, batch, str(work / "parts" / f"{n}.parquet")))
                 for n, (_, s, zip_no, batch) in enumerate(_tasks(sources, task_bytes))]
-        tables, counts, unknown = [], {}, {}
+        tables, counts, unknown, dates = [], {}, {}, {}
 
-        def collect(agency, result):
-            table, c, u = result
+        def collect(agency, zip_no, result):
+            table, c, u, d = result
             tables.append(table)
             counts.setdefault(agency, Counter()).update(c)
             unknown.setdefault(agency, Counter()).update(u)
+            dates.setdefault(agency, {}).setdefault(zip_no, set()).update(d)
             progress(f"Read {len(tables)} of {len(jobs)} batches")
 
         if workers == 1:
             for agency, args in jobs:
-                collect(agency, _process(*args))
+                collect(agency, args[1], _process(*args))
         else:
             with ProcessPoolExecutor(workers) as pool:
-                running = {pool.submit(_process, *args): agency for agency, args in jobs}
+                running = {pool.submit(_process, *args): (agency, args[1]) for agency, args in jobs}
                 for f in as_completed(running):
-                    collect(running[f], f.result())
+                    collect(*running[f], f.result())
 
         progress("Matching bonds")
         bonds, links, no_cusip = match_bonds(pa.concat_tables(tables), spill=work / "spill")
@@ -132,7 +134,7 @@ def build(raw, out, workers=None, csv=True, task_bytes=50_000_000, progress=lamb
         del bonds, links
         con.execute(f"CREATE VIEW parts AS SELECT * FROM read_parquet({quoted(work / 'parts' / '*.parquet')})")
         write_tables(con, work, csv)
-        report = _report(con, counts, unknown, no_cusip)
+        report = _report(con, counts, unknown, no_cusip, dates)
         con.close()
         (work / "run_report.json").write_text(json.dumps(report, indent=2))
         publish(work, out)
@@ -141,7 +143,13 @@ def build(raw, out, workers=None, csv=True, task_bytes=50_000_000, progress=lamb
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _report(con, counts, unknown, no_cusip):
+def _oldest(zips):
+    """The date of an agency's oldest ZIP, or None if any ZIP has no date."""
+    newest = [max((d for d in dates if d), default=None) for dates in zips.values() if dates]
+    return min(newest).isoformat() if newest and None not in newest else None
+
+
+def _report(con, counts, unknown, no_cusip, dates):
     keys = ("files_read", "files_unreadable", "company_records_skipped", "bonds", "actions_read", "duplicates_dropped",
             "actions_written", "bad_dates")
     has = lambda *a: " AND ".join(f"contains(agencies, '{x}')" for x in a)
@@ -150,6 +158,7 @@ def _report(con, counts, unknown, no_cusip):
     ambiguous = dict(con.execute("SELECT agency, count(*) FROM latest WHERE status = 'ambiguous' GROUP BY 1").fetchall())
     return {
         "agencies": {a: {k: counts[a][k] for k in keys} | {
+            "oldest_zip_date": _oldest(dates[a]),
             "bonds_without_cusip": no_cusip.get(a, 0),
             "unrecognised_ratings": dict(unknown[a].most_common())} for a in LABELS if a in counts},
         "bonds_total": one("SELECT count(*) FROM bonds"),

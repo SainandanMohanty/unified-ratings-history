@@ -189,3 +189,48 @@ def test_every_answer_prints_on_screen(run_agencies, capsys, args, expected):
     out = run_agencies(moodys=[b[0]], sp=[b[1]])
     assert main([str(out) if x == "SELF" else x for x in args] + ["--from-build", str(out)]) == 0
     assert expected in capsys.readouterr().out
+
+
+def test_first_uses_a_later_move_when_the_earliest_is_too_far_away(ask):
+    got = ask("first", moodys=[bond(action("A1", "2015-01-01"), action("A2", "2016-01-01"), action("A3", "2016-06-15"), cusip=C1)],
+              sp=[bond(action("A+", "2015-01-01"), action("A", "2016-11-25"), cusip=C1)])
+    assert leads(got) == [("moodys, sp", "downgrade", "moodys", "163", "1")]
+
+
+LATE = {"moodys": [bond(action("A1", "2020-01-01"), action("A3", "2025-11-01"), cusip=C1)],
+        "sp": [bond(action("A+", "2020-01-01"), action("A-", "2025-11-20"), cusip=C1)]}
+
+
+def test_first_leaves_out_months_that_may_be_incomplete_unless_asked(ask):
+    assert ask("first", **LATE) == []
+    assert leads(ask("first", "--to", "2025-12-31", **LATE)) == [("moodys, sp", "downgrade", "moodys", "19", "1")]
+
+
+@pytest.mark.parametrize("args, warned", [(["changes"], True), (["changes", "--to", "2025-09-30"], False), (["changes", "--to", "2025-10-01"], True),
+                                          (["first", "--to", "2025-12-31"], True), (["first", "--to", "2025-09-30"], False)])
+def test_months_that_may_be_incomplete_come_with_a_warning(run_agencies, capsys, tmp_path, args, warned):
+    out = run_agencies(**LATE)
+    assert main([*args, "--from-build", str(out), "--file", str(tmp_path / "a.csv")]) == 0
+    assert ("12 months late" in capsys.readouterr().out) is warned
+
+
+def test_lookup_on_a_date_ignores_bonds_that_had_matured(ask, tmp_path):
+    (tmp_path / "mine.csv").write_text(f"{C1}\n{C2}\n")
+    bonds = [bond(action("A1", "2015-01-01"), cusip=C1, maturity="2018-06-30"), bond(action("A1", "2015-01-01"), cusip=C2, maturity="2018-07-01")]
+    got = ask("lookup", str(tmp_path / "mine.csv"), "--date", "2018-06-30", moodys=bonds)
+    assert pick(got, "found", "moodys_rating", "overall_rank") == [("true", "", ""), ("true", "A1", "5")]
+
+
+@pytest.mark.parametrize("text", [f"id,CUSIP9\n1,{C1}\n", f"bond;cusip\nx;{C1}\n", f"bond\tcusip\nx\t{C1}\n"])
+def test_lookup_refuses_to_guess_the_column(run_agencies, tmp_path, capsys, text):
+    out = run_agencies(moodys=[bond(action(), cusip=C1)])
+    (tmp_path / "mine.csv").write_text(text)
+    assert main(["lookup", str(tmp_path / "mine.csv"), "--from-build", str(out)]) == 1
+    assert "column called cusip" in capsys.readouterr().err
+
+
+def test_first_says_why_recent_months_are_empty(run_agencies, capsys):
+    out = run_agencies(**LATE)
+    assert main(["first", "--from", "2025-10-01", "--from-build", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "Nothing found" in text and "Stops at 2025-09-30" in text
